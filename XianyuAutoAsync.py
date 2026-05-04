@@ -1160,6 +1160,9 @@ class XianyuLive:
         if self.stream_watchdog_task:
             status = "已完成" if self.stream_watchdog_task.done() else "运行中"
             other_tasks_status.append(f"业务流看门狗({status})")
+        if self.delivery_recovery_task:
+            status = "已完成" if self.delivery_recovery_task.done() else "运行中"
+            other_tasks_status.append(f"发货补偿任务({status})")
         
         if other_tasks_status:
             logger.info(f"【{self.cookie_id}】其他任务继续运行（不依赖WebSocket）: {', '.join(other_tasks_status)}")
@@ -1203,6 +1206,12 @@ class XianyuLive:
                     tasks_to_cancel.append(("业务流看门狗", self.stream_watchdog_task))
                 else:
                     logger.debug(f"【{self.cookie_id}】业务流看门狗已完成，跳过")
+
+            if self.delivery_recovery_task:
+                if not self.delivery_recovery_task.done():
+                    tasks_to_cancel.append(("发货补偿任务", self.delivery_recovery_task))
+                else:
+                    logger.debug(f"【{self.cookie_id}】发货补偿任务已完成，跳过")
             
             if not tasks_to_cancel:
                 logger.info(f"【{self.cookie_id}】没有后台任务需要取消（所有任务已完成或不存在）")
@@ -1212,6 +1221,7 @@ class XianyuLive:
                 self.cleanup_task = None
                 self.cookie_refresh_task = None
                 self.stream_watchdog_task = None
+                self.delivery_recovery_task = None
                 return
             
             logger.info(f"【{self.cookie_id}】开始取消 {len(tasks_to_cancel)} 个未完成的后台任务...")
@@ -1347,6 +1357,7 @@ class XianyuLive:
             self.cleanup_task = None
             self.cookie_refresh_task = None
             self.stream_watchdog_task = None
+            self.delivery_recovery_task = None
             logger.info(f"【{self.cookie_id}】后台任务引用已全部重置")
 
     def _calculate_retry_delay(self, error_msg: str) -> int:
@@ -1589,6 +1600,12 @@ class XianyuLive:
         self.stream_watchdog_trigger_times = deque(maxlen=8)
         self.message_stream_notification_window = max(self.message_stream_watchdog_timeout * 2, 3600)
         self.message_stream_notification_cooldown = max(self.message_stream_watchdog_timeout, 1800)
+        self.delivery_recovery_task = None
+        self.delivery_recovery_interval = max(30, int(os.getenv("DELIVERY_RECOVERY_INTERVAL", "60") or 60))
+        self.delivery_recovery_window_hours = max(1, int(os.getenv("DELIVERY_RECOVERY_WINDOW_HOURS", "6") or 6))
+        self.delivery_recovery_attempt_cooldown = max(60, int(os.getenv("DELIVERY_RECOVERY_ATTEMPT_COOLDOWN", "180") or 180))
+        self.delivery_recovery_inflight = set()
+        self.delivery_recovery_attempts = {}
 
         prewarmed_token_info = self.pop_auth_prewarmed_token(self.cookie_id)
         if prewarmed_token_info:
@@ -4030,6 +4047,173 @@ class XianyuLive:
             logger.error(f"【{self.cookie_id}】提取订单ID失败: {self._safe_str(e)}")
             return None
 
+    def _is_delivery_recovery_ws_ready(self) -> bool:
+        """发货补偿只在当前WebSocket可发送时执行。"""
+        ws = getattr(self, 'ws', None)
+        if not ws or self.connection_state != ConnectionState.CONNECTED:
+            return False
+        if getattr(ws, 'closed', False):
+            return False
+        close_code = getattr(ws, 'close_code', None)
+        return close_code is None
+
+    def _get_pending_auto_delivery_recovery_orders(self, limit: int = 10):
+        """查找近期待发货且没有任何发货进度的订单，用于断线后的补偿投递。"""
+        window_clause = f'-{int(self.delivery_recovery_window_hours)} hours'
+        with db_manager.lock:
+            try:
+                cursor = db_manager.conn.cursor()
+                cursor.execute(
+                    '''
+                    SELECT o.order_id, o.item_id, o.buyer_id, o.buyer_nick, o.sid,
+                           o.quantity, o.amount, o.order_status, o.created_at,
+                           o.updated_at, o.platform_paid_at
+                    FROM orders o
+                    WHERE o.cookie_id = ?
+                      AND o.order_status IN ('pending_ship', 'pending_delivery')
+                      AND datetime(COALESCE(o.platform_paid_at, o.updated_at, o.created_at)) >= datetime('now', ?)
+                      AND (o.quantity IS NULL OR TRIM(o.quantity) = '' OR CAST(o.quantity AS INTEGER) <= 1)
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM delivery_finalization_states dfs
+                          WHERE dfs.order_id = o.order_id
+                            AND dfs.status IN ('sent', 'finalized')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM delivery_logs dl
+                          WHERE dl.order_id = o.order_id
+                            AND dl.status = 'success'
+                      )
+                    ORDER BY datetime(COALESCE(o.platform_paid_at, o.updated_at, o.created_at)) ASC
+                    LIMIT ?
+                    ''',
+                    (self.cookie_id, window_clause, int(limit))
+                )
+                orders = []
+                for row in cursor.fetchall():
+                    orders.append({
+                        'order_id': row[0],
+                        'item_id': row[1],
+                        'buyer_id': row[2],
+                        'buyer_nick': row[3],
+                        'sid': row[4],
+                        'quantity': row[5],
+                        'amount': row[6],
+                        'order_status': row[7],
+                        'created_at': row[8],
+                        'updated_at': row[9],
+                        'platform_paid_at': row[10],
+                    })
+                return orders
+            except Exception as e:
+                logger.error(f"【{self.cookie_id}】查询待补偿发货订单失败: {self._safe_str(e)}")
+                return []
+
+    async def _recover_pending_auto_delivery_orders(self):
+        if not self.is_auto_confirm_enabled():
+            logger.debug(f"【{self.cookie_id}】自动确认发货未启用，跳过发货补偿扫描")
+            return
+
+        if not self._is_delivery_recovery_ws_ready():
+            logger.debug(f"【{self.cookie_id}】WebSocket未就绪，跳过发货补偿扫描")
+            return
+
+        orders = self._get_pending_auto_delivery_recovery_orders(limit=10)
+        if not orders:
+            return
+
+        now = time.time()
+        logger.warning(f"【{self.cookie_id}】发现 {len(orders)} 个待补偿自动发货订单")
+
+        for order in orders:
+            order_id = str(order.get('order_id') or '').strip()
+            item_id = str(order.get('item_id') or '').strip()
+            buyer_id = str(order.get('buyer_id') or '').strip()
+            sid = str(order.get('sid') or '').strip()
+
+            if not order_id or not item_id or not buyer_id:
+                logger.warning(
+                    f"【{self.cookie_id}】待补偿订单关键信息不完整，跳过: "
+                    f"order_id={order_id or '-'}, item_id={item_id or '-'}, buyer_id={buyer_id or '-'}"
+                )
+                continue
+
+            if order_id in self.delivery_recovery_inflight:
+                logger.info(f"【{self.cookie_id}】订单 {order_id} 发货补偿正在执行，跳过重复投递")
+                continue
+
+            last_attempt_at = self.delivery_recovery_attempts.get(order_id, 0)
+            if now - last_attempt_at < self.delivery_recovery_attempt_cooldown:
+                remaining = int(self.delivery_recovery_attempt_cooldown - (now - last_attempt_at))
+                logger.info(f"【{self.cookie_id}】订单 {order_id} 发货补偿冷却中，剩余 {remaining}s")
+                continue
+
+            if not self.can_auto_delivery(order_id):
+                continue
+
+            if not self._is_delivery_recovery_ws_ready():
+                logger.warning(f"【{self.cookie_id}】发货补偿执行前WebSocket已不可用，停止本轮扫描")
+                return
+
+            chat_id = sid.split('@')[0] if sid else buyer_id
+            msg_time = time.strftime('%Y-%m-%d %H:%M:%S')
+            msg_id = f"recovery_{order_id[-8:]}"
+
+            self.delivery_recovery_attempts[order_id] = time.time()
+            self.delivery_recovery_inflight.add(order_id)
+            try:
+                logger.warning(
+                    f"【{self.cookie_id}】开始补偿自动发货: order_id={order_id}, "
+                    f"item_id={item_id}, buyer_id={buyer_id}, chat_id={chat_id}"
+                )
+                await self._handle_simple_message_auto_delivery(
+                    websocket=self.ws,
+                    order_id=order_id,
+                    item_id=item_id,
+                    user_id=buyer_id,
+                    chat_id=chat_id,
+                    msg_time=msg_time,
+                    msg_id=msg_id
+                )
+            except asyncio.CancelledError:
+                logger.warning(f"【{self.cookie_id}】订单 {order_id} 发货补偿任务被取消，等待下一轮补偿")
+                raise
+            except Exception as e:
+                logger.error(f"【{self.cookie_id}】订单 {order_id} 发货补偿异常: {self._safe_str(e)}")
+                self._record_delivery_log(
+                    order_id=order_id,
+                    item_id=item_id,
+                    buyer_id=buyer_id,
+                    status='failed',
+                    reason=f"发货补偿异常: {self._safe_str(e)}",
+                    channel='auto'
+                )
+            finally:
+                self.delivery_recovery_inflight.discard(order_id)
+
+    async def delivery_recovery_loop(self):
+        """断线或任务取消后，补偿投递已入库但未发货的待发货订单。"""
+        logger.info(
+            f"【{self.cookie_id}】发货补偿任务启动: interval={self.delivery_recovery_interval}s, "
+            f"window={self.delivery_recovery_window_hours}h"
+        )
+        try:
+            while True:
+                try:
+                    await self._recover_pending_auto_delivery_orders()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"【{self.cookie_id}】发货补偿扫描异常: {self._safe_str(e)}")
+
+                await self._interruptible_sleep(self.delivery_recovery_interval)
+        except asyncio.CancelledError:
+            logger.info(f"【{self.cookie_id}】发货补偿任务已取消")
+            raise
+        finally:
+            logger.info(f"【{self.cookie_id}】发货补偿任务已退出")
+
     async def _handle_simple_message_auto_delivery(self, websocket, order_id: str, item_id: str, 
                                                     user_id: str, chat_id: str, msg_time: str, msg_id: str):
         """处理简化结构消息的自动发货逻辑
@@ -4367,6 +4551,21 @@ class XianyuLive:
                         chat_id=chat_id
                     )
 
+        except asyncio.CancelledError:
+            self._release_data_reservation_if_needed(
+                delivery_result if 'delivery_result' in locals() and isinstance(delivery_result, dict) else delivery_rule_meta if 'delivery_rule_meta' in locals() else None,
+                error='自动发货任务被取消，等待补偿重试'
+            )
+            self._record_delivery_log(
+                order_id=order_id,
+                item_id=item_id,
+                buyer_id=user_id,
+                status='failed',
+                reason='简化消息自动发货任务被取消，等待补偿重试',
+                channel='auto'
+            )
+            logger.warning(f'[{msg_time}] 【{self.cookie_id}】[{msg_id}] 简化消息自动发货任务被取消，等待补偿重试')
+            raise
         except Exception as e:
             self._release_data_reservation_if_needed(
                 delivery_result if 'delivery_result' in locals() and isinstance(delivery_result, dict) else delivery_rule_meta if 'delivery_rule_meta' in locals() else None,
@@ -10559,24 +10758,23 @@ class XianyuLive:
             if method == 'POST' and params:
                 logger.warning(f"POST请求参数: {json.dumps(params, ensure_ascii=False)}")
 
-            # 确保session存在
-            if not self.session:
-                await self.create_session()
-
-            # 发起HTTP请求
+            # API卡券可能从 FastAPI 手动发货协程触发，也可能从闲鱼WS协程触发。
+            # 复用 self.session 会跨事件循环，手动发货时 aiohttp 会报:
+            # "Timeout context manager should be used inside a task"。
+            # 这里使用短生命周期 session，隔离发货API调用和闲鱼会话保活/WS会话。
             timeout_obj = aiohttp.ClientTimeout(total=timeout)
-
-            if method == 'GET':
-                async with self.session.get(url, headers=headers, params=params, timeout=timeout_obj) as response:
-                    status_code = response.status
-                    response_text = await response.text()
-            elif method == 'POST':
-                async with self.session.post(url, headers=headers, json=params, timeout=timeout_obj) as response:
-                    status_code = response.status
-                    response_text = await response.text()
-            else:
-                logger.error(f"不支持的HTTP方法: {method}")
-                return None
+            async with aiohttp.ClientSession(timeout=timeout_obj) as api_session:
+                if method == 'GET':
+                    async with api_session.get(url, headers=headers, params=params) as response:
+                        status_code = response.status
+                        response_text = await response.text()
+                elif method == 'POST':
+                    async with api_session.post(url, headers=headers, json=params) as response:
+                        status_code = response.status
+                        response_text = await response.text()
+                else:
+                    logger.error(f"不支持的HTTP方法: {method}")
+                    return None
 
             if status_code == 200:
                 # 尝试解析JSON响应，如果失败则使用原始文本
@@ -14598,7 +14796,7 @@ class XianyuLive:
                             self._reset_stream_activity_state(self.last_successful_connection)
 
                             # 记录后台任务启动前的状态
-                            logger.warning(f"【{self.cookie_id}】准备启动后台任务 - 当前状态: heartbeat={self.heartbeat_task}, token_refresh={self.token_refresh_task}, cleanup={self.cleanup_task}, cookie_refresh={self.cookie_refresh_task}, stream_watchdog={self.stream_watchdog_task}")
+                            logger.warning(f"【{self.cookie_id}】准备启动后台任务 - 当前状态: heartbeat={self.heartbeat_task}, token_refresh={self.token_refresh_task}, cleanup={self.cleanup_task}, cookie_refresh={self.cookie_refresh_task}, stream_watchdog={self.stream_watchdog_task}, delivery_recovery={self.delivery_recovery_task}")
                             
                             # 如果存在心跳任务引用，先清理（心跳任务依赖WebSocket，必须重启）
                             if self.heartbeat_task:
@@ -14640,6 +14838,13 @@ class XianyuLive:
                             else:
                                 logger.info(f"【{self.cookie_id}】业务流看门狗任务已在运行，跳过启动")
 
+                            if not self.delivery_recovery_task or self.delivery_recovery_task.done():
+                                logger.info(f"【{self.cookie_id}】启动发货补偿任务...")
+                                self.delivery_recovery_task = asyncio.create_task(self.delivery_recovery_loop())
+                                tasks_started.append("发货补偿")
+                            else:
+                                logger.info(f"【{self.cookie_id}】发货补偿任务已在运行，跳过启动")
+
                             # 启动消息队列工作协程（高性能消息处理）
                             if self.message_queue_enabled:
                                 await self._start_message_queue_workers()
@@ -14648,7 +14853,7 @@ class XianyuLive:
                             # 记录所有后台任务状态
                             if tasks_started:
                                 logger.info(f"【{self.cookie_id}】✅ 新启动的任务: {', '.join(tasks_started)}")
-                            logger.info(f"【{self.cookie_id}】✅ 所有后台任务状态: 心跳(已启动), 会话保活({'运行中' if self.token_refresh_task and not self.token_refresh_task.done() else '已启动'}), 暂停清理({'运行中' if self.cleanup_task and not self.cleanup_task.done() else '已启动'}), Cookie刷新({'运行中' if self.cookie_refresh_task and not self.cookie_refresh_task.done() else '已启动'}), 业务流看门狗({'运行中' if self.stream_watchdog_task and not self.stream_watchdog_task.done() else '已启动'})")
+                            logger.info(f"【{self.cookie_id}】✅ 所有后台任务状态: 心跳(已启动), 会话保活({'运行中' if self.token_refresh_task and not self.token_refresh_task.done() else '已启动'}), 暂停清理({'运行中' if self.cleanup_task and not self.cleanup_task.done() else '已启动'}), Cookie刷新({'运行中' if self.cookie_refresh_task and not self.cookie_refresh_task.done() else '已启动'}), 业务流看门狗({'运行中' if self.stream_watchdog_task and not self.stream_watchdog_task.done() else '已启动'}), 发货补偿({'运行中' if self.delivery_recovery_task and not self.delivery_recovery_task.done() else '已启动'})")
                             
                             logger.info(f"【{self.cookie_id}】开始监听WebSocket消息...")
                             logger.info(f"【{self.cookie_id}】WebSocket连接状态正常，等待服务器消息...")
@@ -14902,6 +15107,7 @@ class XianyuLive:
                         self.cleanup_task = None
                         self.cookie_refresh_task = None
                         self.stream_watchdog_task = None
+                        self.delivery_recovery_task = None
                         logger.warning(f"【{self.cookie_id}】清理失败，已强制重置所有任务引用")
                         # 使用可中断的sleep，并定期输出日志
                         logger.info(f"【{self.cookie_id}】清理失败后开始等待 {retry_delay} 秒...")
@@ -14945,7 +15151,8 @@ class XianyuLive:
                 self.token_refresh_task and not self.token_refresh_task.done(),
                 self.cleanup_task and not self.cleanup_task.done(),
                 self.cookie_refresh_task and not self.cookie_refresh_task.done(),
-                self.stream_watchdog_task and not self.stream_watchdog_task.done()
+                self.stream_watchdog_task and not self.stream_watchdog_task.done(),
+                self.delivery_recovery_task and not self.delivery_recovery_task.done()
             ])
             
             if has_pending_tasks:
@@ -14967,6 +15174,7 @@ class XianyuLive:
                     self.cleanup_task = None
                     self.cookie_refresh_task = None
                     self.stream_watchdog_task = None
+                    self.delivery_recovery_task = None
             else:
                 logger.info(f"【{self.cookie_id}】所有后台任务已清理完成，跳过重复清理")
                 # 确保任务引用被重置
@@ -14975,6 +15183,7 @@ class XianyuLive:
                 self.cleanup_task = None
                 self.cookie_refresh_task = None
                 self.stream_watchdog_task = None
+                self.delivery_recovery_task = None
             
             # 清理所有后台任务
             if self.background_tasks:
